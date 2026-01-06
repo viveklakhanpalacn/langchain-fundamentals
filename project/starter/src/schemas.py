@@ -1,5 +1,5 @@
 from langchain_core.messages import BaseMessage
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, confloat
 from typing import List, Optional, Dict, Any, Literal, TypedDict
 from datetime import datetime
 
@@ -8,16 +8,17 @@ class DocumentChunk(BaseModel):
     """Represents a chunk of document content"""
     doc_id: str = Field(description="Document identifier")
     content: str = Field(description="The actual text content")
-    metadata: Dict[str, Any] = Field(default_factory=lambda: dict, description="Additional metadata")
+    metadata: Dict[str, Any] = Field(default_factory=dict, description="Additional metadata")
     relevance_score: float = Field(default=0.0, description="Relevance score for retrieval")
 
 
-# TODO: Implement the AnswerResponse schema for structured Q&A responses.
-# This schema should include fields for the question, answer, sources, confidence, and timestamp.
-# Refer to README.md Task 1.1 for detailed field requirements.
 class AnswerResponse(BaseModel):
     """Structured response for Q&A tasks - TO BE IMPLEMENTED"""
-    pass
+    question: str = Field(description="The original user question")
+    answer: str = Field(description="The generated answer")
+    sources: List[str] = Field(description="List of source document IDs used")
+    confidence: confloat(ge=0.0, le=1.0) = Field(description="Confidence scrore for the answer: A floating-point value representing probability, must be between 0 and 1 inclusive.")
+    timestamp: datetime = Field(default_factory=datetime.now)
 
 
 
@@ -45,19 +46,18 @@ class UpdateMemoryResponse(BaseModel):
     document_ids: List[str] = Field(default_factory=lambda: list, description="List of documents ids that are relevant to the users last message")
 
 
-# TODO: Implement the UserIntent schema for intent classification.
-# This schema should include fields for intent_type, confidence, and reasoning.
-# Refer to README.md Task 1.2 for detailed field requirements.
 class UserIntent(BaseModel):
     """User intent classification - TO BE IMPLEMENTED"""
-    pass
+    intent_type: Literal["summarization", "qa", "calculation", "unknown"] = Field(description="The classified intent type")
+    confidence: confloat(ge=0.0, le=1.0) = Field(description="Confidence score for the intent classification. A floating-point value representing probability, must be between 0 and 1 inclusive. ")
+    reasoning: str = Field(description="Explanation of the intent classification")
 
 
 class SessionState(BaseModel):
     """Session state"""
     session_id: str
     user_id: str
-    conversation_history: List[TypedDict] = Field(default_factory=lambda: list)
+    conversation_history: List[Dict[str, Any]] = Field(default_factory=list)
     document_context: List[str] = Field(default_factory=lambda: list, description="Active document IDs")
     created_at: datetime = Field(default_factory=datetime.now)
     last_updated: datetime = Field(default_factory=datetime.now)

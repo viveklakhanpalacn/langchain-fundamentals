@@ -8,6 +8,7 @@ from langchain.tools import tool
 from pydantic import BaseModel, Field
 import re
 import json
+import ast
 from datetime import datetime
 
 
@@ -59,16 +60,64 @@ class ToolLogger:
             json.dump(self.logs, f, indent=2)
 
 
-# TODO: Implement the calculator tool using the @tool decorator.
-# This tool should safely evaluate mathematical expressions and log its usage.
-# Refer to README.md Task 4.1 for detailed implementation requirements.
+
+def _is_safe_expression(expr: str) -> bool:
+    """
+    Allow only numeric literals and + - * / % ** parentheses.
+    Disallow names, attribute access, calls, comprehensions, etc.
+    """
+    try:
+        node = ast.parse(expr, mode="eval")
+    except Exception:
+        return False
+
+    allowed_nodes = (
+        ast.Expression, ast.BinOp, ast.UnaryOp,
+        ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Mod, ast.Pow,
+        ast.USub, ast.UAdd, ast.Constant
+    )
+
+    def _walk(n):
+        if isinstance(n, (ast.Name, ast.Attribute, ast.Call, ast.Subscript, ast.Dict, ast.List, ast.Tuple, ast.Compare)):
+            return False
+        if not isinstance(n, allowed_nodes):
+            return False
+        for child in ast.iter_child_nodes(n):
+            if not _walk(child):
+                return False
+        return True
+
+    return _walk(node)
+
 def create_calculator_tool(logger: ToolLogger):
     """
-    Creates a calculator tool - TO BE IMPLEMENTED
+    Evaluate a mathematical expression and return the result.
+    Allowed: numbers and + - * / % ** with parentheses.
     """
-    # Your implementation here
-    pass
+    @tool
+    def calculator(expression: str) -> str:
+        """
+        Evaluate a mathematical expression and return the result.
+        Args:
+            expression: A string containing a mathematical expression (e.g., "2 + 2 * 3")
+        Returns:
+            The result of the evaluated expression as a string
+        """
+        try:
+            if not _is_safe_expression(expression):
+                error_msg = "Unsafe or invalid expression. Allowed: numbers and + - * / % ** with parentheses."
+                logger.log_tool_use("calculator", {"expression": expression}, {"error": error_msg})
+                return error_msg
 
+            # Evaluate with no builtins and no globals
+            result = eval(compile(ast.parse(expression, mode="eval"), "<expr>", "eval"), {"__builtins__": {}}, {})
+            logger.log_tool_use("calculator", {"expression": expression}, {"result": result})
+            return str(result)
+        except Exception as e:
+            error_msg = f"Error evaluating expression: {e}"
+            logger.log_tool_use("calculator", {"expression": expression}, {"error": error_msg})
+            return error_msg
+    return calculator
 
 def create_document_search_tool(retriever, logger: ToolLogger):
     """

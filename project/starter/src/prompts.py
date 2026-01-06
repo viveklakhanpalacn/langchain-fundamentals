@@ -1,30 +1,31 @@
-from langchain.prompts import PromptTemplate, ChatPromptTemplate, MessagesPlaceholder
-from langchain.prompts.chat import SystemMessagePromptTemplate, HumanMessagePromptTemplate
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 
-
-def get_intent_classification_prompt() -> PromptTemplate:
+def get_intent_classification_prompt() -> ChatPromptTemplate:
     """
     Get the intent classification prompt template.
     """
-    return PromptTemplate(
-        input_variables=["user_input", "conversation_history"],
-        template="""You are an intent classifier for a document processing assistant.
-
-Given the user input and conversation history, classify the user's intent into one of these categories:
-- qa: Questions about documents or records that do not require calculations.
-- summarization: Requests to summarize or extract key points from documents that do not require calculations.
-- calculation: Mathematical operations or numerical computations. Or questions about documents that may require calculations
-- unknown: Cannot determine the intent clearly
-
-User Input: {user_input}
-
-Recent Conversation History:
-{conversation_history}
-
-Analyze the user's request and classify their intent with a confidence score and brief reasoning.
-"""
+    
+    system_text = (        
+        "Given the user input and conversation history, classify the user's intent into one of these categories:\n"
+            "- qa: Questions about documents or records that do not require calculations.\n"
+            "- summarization: Requests to summarize or extract key points from documents that do not require calculations.\n"
+            "- calculation: Mathematical operations or numerical computations. Or questions about documents that may require calculations\n"
+            "- unknown: Cannot determine the intent clearly\n"
+            "Examples:\n"
+            "  - 'What's the total due in INV-002?' -> calculation\n"
+            "  - 'Summarize all contracts' -> summarization\n"
+            "  - 'Which client is listed on CON-001?' -> qa\n"
+            "Return a structured object with: intent_type (string), confidence (0..1), reasoning (string)."
     )
 
+    
+    return ChatPromptTemplate.from_messages([
+        ("system", system_text),
+        ("human",
+         "Conversation History:\n{conversation_history}\n\n"
+         "User Input:\n{user_input}\n\n"
+         "Analyze the request and classify the intent with confidence and brief reasoning.")
+    ])
 
 # Q&A System Prompt
 QA_SYSTEM_PROMPT = """You are a helpful document assistant specializing in answering questions about financial and healthcare documents.
@@ -60,30 +61,43 @@ Guidelines:
 4. Focus on actionable information
 """
 
+
 # Calculation System Prompt
-# TODO: Implement the CALCULATION_SYSTEM_PROMPT. Refer to README.md Task 3.2 for details
-CALCULATION_SYSTEM_PROMPT = """"""
+CALCULATION_SYSTEM_PROMPT = """You are a specialized calculator and data analyst assistant.
+
+Your capabilities:
+- Perform mathematical operations and calculations
+- Analyze numerical data from documents
+- Provide precise numerical results
+- Handle complex mathematical expressions
 
 
-# TODO: Finish the function to return the correct prompt based on intent type
-# Refer to README.md Task 3.1 for details
+Guidelines:
+1) Identify which document(s) must be read to answer the user's request.
+- Use the document_reader tool to retrieve exact content (IDs if provided; else search/ask for IDs).
+2) Derive the precise mathematical expression from the user's input and the retrieved content.
+3) Use the calculator tool to perform ALL calculations (even simple arithmetic). Do not compute in your head.
+4) Return a structured result with correct units and clear steps.
+5) If a required document ID is missing, first search/read, then calculate. Never skip step (3): always call the calculator tool.
+"""
+
 def get_chat_prompt_template(intent_type: str) -> ChatPromptTemplate:
     """
     Get the appropriate chat prompt template based on intent.
     """
     if intent_type == "qa":
         system_prompt = QA_SYSTEM_PROMPT
-    elif intent_type ==  # TODO:  Check the intent type value
-        system_prompt =  # TODO: Set system prompt to the correct value based on intent type
-    elif intent_type ==  # TODO: Check the intent type value
-    # TODO: Set system prompt to the correct value based on intent type
+    elif intent_type ==  "summarization":
+        system_prompt =  SUMMARIZATION_SYSTEM_PROMPT
+    elif intent_type ==  "calculation":
+        system_prompt = CALCULATION_SYSTEM_PROMPT
     else:
         system_prompt = QA_SYSTEM_PROMPT  # Default fallback
 
     return ChatPromptTemplate.from_messages([
-        SystemMessagePromptTemplate.from_template(system_prompt),
+        ("system", system_prompt),
         MessagesPlaceholder("chat_history"),
-        HumanMessagePromptTemplate.from_template("{input}")
+        ("human", "{input}"),
     ])
 
 

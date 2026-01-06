@@ -7,11 +7,11 @@ import uuid
 from langchain_core.messages import BaseMessage
 from langchain_openai import ChatOpenAI
 
-from schemas import SessionState
-from retrieval import SimulatedRetriever
-from tools import get_all_tools, ToolLogger
-from agent import create_workflow, AgentState
-from prompts import MEMORY_SUMMARY_PROMPT
+from .schemas import SessionState
+from .retrieval import SimulatedRetriever
+from .tools import get_all_tools, ToolLogger
+from .agent import create_workflow, AgentState, normalize_history
+from .prompts import MEMORY_SUMMARY_PROMPT
 
 
 class DocumentAssistant:
@@ -76,7 +76,9 @@ class DocumentAssistant:
         filepath = os.path.join(self.session_storage_path, f"{session_id}.json")
         with open(filepath, 'r') as f:
             data = json.load(f)
-        return SessionState(**data)
+        session = SessionState(**data)
+        session.conversation_history = normalize_history(session.conversation_history)
+        return session
 
     def _save_session(self) -> None:
         if self.current_session:
@@ -85,6 +87,14 @@ class DocumentAssistant:
                 f"{self.current_session.session_id}.json"
             )
             session_dict = self.current_session.dict()
+
+            # Convert BaseMessage objects to dicts for JSON serialization
+            if session_dict.get("conversation_history"):
+                session_dict["conversation_history"] = [
+                    {"role": m.type, "content": getattr(m, "content", str(m))}
+                    if hasattr(m, 'type') else m
+                    for m in session_dict["conversation_history"]
+            ]
 
             def serialize_datetime(obj):
                 if isinstance(obj, datetime):
@@ -116,24 +126,22 @@ class DocumentAssistant:
     def process_message(self, user_input: str) -> Dict[str, Any]:
         """Process a user message using the LangGraph workflow."""
 
-#TODO: Complete the config dictionary to set the thread_ud, llm, and tools to the workflow
         # Refer to README.md Task 2.6 for details
         config = {
             "configurable": {
-                "thread_id": # TODO: Set this to the session id of the current sessions
-                "llm": # TODO Set this to the LLM instance (self.llm)
-                "tools": # TODO Set this to the list of tools
+                "thread_id": self.current_session.session_id,
+                "llm": self.llm,
+                "tools": self.tools
             }
         }
 
         if not self.current_session:
             raise ValueError("No active session. Call start_session() first.")
         initial_state: AgentState = {
-            "messages": [],
+            "messages": self.current_session.conversation_history or [],
             "user_input": user_input,
             "intent": None,
             "next_step": "classify_intent",
-            "conversation_history": self.current_session.conversation_history,
             "conversation_summary": self._get_conversation_summary(config),
             "active_documents": self.current_session.document_context,
             "current_response": None,
@@ -146,10 +154,11 @@ class DocumentAssistant:
         try:
             # Invoke the workflow with a thread_id equal to the session_id
             final_state = self.workflow.invoke(initial_state, config=config)
-            # Update session with new state
-            if final_state.get("messages"):
-
-                self.current_session.conversation_history.append(final_state)
+            print("final_state:", final_state)
+            # Store only dicts to keep Pydantic serialization clean
+            if final_state.get("messages_for_storage"):
+                # Store only dicts in SessionState
+                self.current_session.conversation_history.extend(final_state["messages_for_storage"])
                 self.current_session.last_updated = datetime.now()
                 if final_state.get("active_documents"):
                     self.current_session.document_context = list(set(
@@ -157,9 +166,19 @@ class DocumentAssistant:
                         final_state["active_documents"]
                     ))
                 self._save_session()
+            response_text = None
+            msgs = final_state.get("messages") or []
+            if msgs:
+                last = msgs[-1]
+                response_text = getattr(last, "content", None) or (last.get("content") if isinstance(last, dict) else None)
+            if not response_text and final_state.get("current_response"):
+                cr = final_state["current_response"]
+                # try common structured fields
+                response_text = cr.get("answer") or cr.get("summary") or cr.get("result") or cr.get("response") or str(cr)
+
             return {
                 "success": True,
-                "response": final_state.get("messages")[-1].content if final_state.get("messages") else None,
+                "response": response_text,
                 "intent": final_state.get("intent").dict() if final_state.get("intent") else None,
                 "tools_used": final_state.get("tools_used", []),
                 "sources": final_state.get("active_documents", []),

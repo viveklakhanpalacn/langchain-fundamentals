@@ -1,25 +1,22 @@
-from typing import TypedDict, Annotated, List, Dict, Any, Optional, Literal
+from typing import TypedDict, Annotated, List, Dict, Any, Optional, Literal, Union
 
-from langchain_core.prompts import ChatPromptTemplate, SystemMessagePromptTemplate, MessagesPlaceholder
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.runnables import RunnableConfig
 from pydantic import BaseModel
 from langgraph.graph import StateGraph, END
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import create_react_agent, tools_condition, ToolNode
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, SystemMessage, ToolMessage
+from langgraph.checkpoint.memory import MemorySaver
 import re
 import operator
-from schemas import (
+from .schemas import (
     UserIntent, SessionState,
     AnswerResponse, SummarizationResponse, CalculationResponse, UpdateMemoryResponse
 )
-from prompts import get_intent_classification_prompt, get_chat_prompt_template, MEMORY_SUMMARY_PROMPT
+from .prompts import get_intent_classification_prompt, get_chat_prompt_template, MEMORY_SUMMARY_PROMPT
 
 
-# TODO: The AgentState class is already implemented for you.  Study the
-# structure to understand how state flows through the LangGraph
-# workflow.  See README.md Task 2.1 for detailed explanations of
-# each property.
 class AgentState(TypedDict):
     """
     The agent state object
@@ -44,12 +41,55 @@ class AgentState(TypedDict):
     session_id: Optional[str]
     user_id: Optional[str]
 
-    # TODO: Modify actions_taken to use an operator.add reducer
-    actions_taken: Annotated[List[str]]
+    actions_taken: Annotated[List[str], operator.add]
 
+def normalize_history(raw: List[Union[str, Dict, BaseMessage]]) -> List[BaseMessage]:
+    """
+    Convert raw history (strings/dicts/BaseMessage) to a list of BaseMessage.
+    Accepts:
+      - BaseMessage objects (returned as-is)
+      - dicts like {"role": "human"|"ai"|"system", "content": "..."}
+      - plain strings (assumed to be human messages)
+    """
+    history: List[BaseMessage] = []
+    for item in raw or []:
+        if isinstance(item, BaseMessage):
+            history.append(item)
+        elif isinstance(item, dict):
+            role = item.get("role", "human").lower()
+            content = item.get("content", "")
+            if role == "system":
+                history.append(SystemMessage(content=content))
+            elif role in ("human", "user"):
+                history.append(HumanMessage(content=content))
+            elif role in ("ai", "assistant", "model"):
+                history.append(AIMessage(content=content))
+            else:
+                # default to human if role is unknown
+                history.append(HumanMessage(content=content))
+        else:
+            # plain string -> human
+            history.append(HumanMessage(content=str(item)))
+    return history
 
-def invoke_react_agent(response_schema: type[BaseModel], messages: List[BaseMessage], llm, tools) -> (
-Dict[str, Any], List[str]):
+def message_to_dict(m: Union[BaseMessage, Dict[str, Any], str]) -> Dict[str, Any]:
+    """Convert a BaseMessage (or dict/string) to a plain dict {role, content} for storage."""
+    if isinstance(m, BaseMessage):
+        # Map langchain roles to simple strings
+        role = getattr(m, "type", None) or (
+            "system" if isinstance(m, SystemMessage)
+            else "human" if isinstance(m, HumanMessage)
+            else "ai"
+        )
+        return {"role": role, "content": getattr(m, "content", str(m))}
+    elif isinstance(m, dict):
+        # assume already in {role, content} form
+        return {"role": m.get("role", "human"), "content": m.get("content", "")}
+    else:
+        # plain string -> human
+        return {"role": "human", "content": str(m)}
+
+def invoke_react_agent(response_schema: type[BaseModel], messages: List[BaseMessage], llm, tools) -> (Dict[str, Any], List[str]):
     llm_with_tools = llm.bind_tools(
         tools
     )
@@ -65,8 +105,6 @@ Dict[str, Any], List[str]):
 
     return result, tools_used
 
-
-# TODO: Implement the classify_intent function.
 # This function should classify the user's intent and set the next step in the workflow.
 # Refer to README.md Task 2.2
 def classify_intent(state: AgentState, config: RunnableConfig) -> AgentState:
@@ -76,19 +114,33 @@ def classify_intent(state: AgentState, config: RunnableConfig) -> AgentState:
     """
 
     llm = config.get("configurable").get("llm")
-    history = state.get("messages", [])
+    prompt_template = get_intent_classification_prompt()
+    # # Normalize history to BaseMessage list
+    # chat_history: List[BaseMessage] = normalize_history(state.get("messages", []))
 
-    # TODO Configure the llm chat model for structured output
+    messages = state.get("messages", [])
+    history_text = "\n".join(m.content for m in messages if getattr(m, "content", None))
+    formatted_prompt = prompt_template.format(
+        user_input=state["user_input"] or "",
+        conversation_history=history_text
+    )
 
-    # TODO Create a formatted prompt with conversation history and user input
+    llm_structured = llm.with_structured_output(UserIntent)
+    response = llm_structured.invoke(formatted_prompt)
 
-    next_step = "qa"
+    intent_to_node = {
+        "qa": "qa_agent",
+        "summarization": "summarization_agent",
+        "calculation": "calculation_agent",
+    }
+    next_step = intent_to_node.get(response.intent_type, "end")
 
-    # TODO: Add conditional logic to set next_step based on intent
+    print (f"Classified intent: {response.intent_type} with confidence {response.confidence}")
 
     return {
-        "actions_taken": ["classify_intent"],
-        # TODO: Update state intent and next_step
+        "actions_taken": state["actions_taken"] + ["classify_intent"],
+        "intent": response,
+        "next_step": next_step,
     }
 
 
@@ -100,101 +152,166 @@ def qa_agent(state: AgentState, config: RunnableConfig) -> AgentState:
     tools = config.get("configurable").get("tools")
 
     prompt_template = get_chat_prompt_template("qa")
-
+    
+    # Normalize history to BaseMessage list
+    chat_history: List[BaseMessage] = normalize_history(state.get("messages", []))
     messages = prompt_template.invoke({
         "input": state["user_input"],
-        "chat_history": state.get("messages", []),
+        "chat_history": chat_history,
     }).to_messages()
 
     result, tools_used = invoke_react_agent(AnswerResponse, messages, llm, tools)
 
+    # after result obtained:
+    if not result.get("messages"):
+        # try to synthesize a message from structured output
+        text = result.get("output") or result.get("response") or str(result)
+        result_messages = [AIMessage(content=text)]
+    else:
+        result_messages = result.get("messages")
+
+    # Persist-safe messages(dicts)
+    storage_messages = [message_to_dict(m) for m in result_messages]
     return {
-        "messages": result.get("messages", []),
-        "actions_taken": ["qa_agent"],
+        "messages": result_messages,
+        "message_for_storage": storage_messages,
+        "actions_taken": state["actions_taken"] + ["qa_agent"],
         "current_response": result,
         "tools_used": tools_used,
         "next_step": "update_memory",
     }
 
-
-# TODO: Implement the summarization_agent function. Refer to README.md Task 2.3
 def summarization_agent(state: AgentState, config: RunnableConfig) -> AgentState:
     """
     Handle summarization tasks and record the action.
     """
+    llm = config.get("configurable").get("llm")
+    tools = config.get("configurable").get("tools")
 
+    prompt_template = get_chat_prompt_template("summarization")
+
+    # Normalize history to BaseMessage list
+    chat_history: List[BaseMessage] = normalize_history(state.get("messages", []))
+    messages = prompt_template.invoke({
+        "input": state["user_input"],
+        "chat_history": chat_history,
+    }).to_messages()
+
+    result, tools_used = invoke_react_agent(SummarizationResponse, messages, llm, tools)
+
+    # after result obtained:
+    if not result.get("messages"):
+        # try to synthesize a message from structured output
+        text = result.get("output") or result.get("response") or str(result)
+        result_messages = [AIMessage(content=text)]
+    else:
+        result_messages = result.get("messages")
+    storage_messages = [message_to_dict(m) for m in result_messages]
     return {
-
+        "messages": result_messages,
+        "message_for_storage": storage_messages,
+        "actions_taken": state["actions_taken"] + ["summarization_agent"],
+        "current_response": result,
+        "tools_used": tools_used,
+        "next_step": "update_memory",
     }
 
-
-# TODO: Implement the calculation_agent function. Refer to README.md Task 2.3
 def calculation_agent(state: AgentState, config: RunnableConfig) -> AgentState:
     """
     Handle calculation tasks and record the action.
     """
+    llm = config.get("configurable").get("llm")
+    tools = config.get("configurable").get("tools")
 
+    prompt_template = get_chat_prompt_template("calculation")
+
+    # Normalize history to BaseMessage list
+    chat_history: List[BaseMessage] = normalize_history(state.get("messages", []))
+    messages = prompt_template.invoke({
+        "input": state["user_input"],
+        "chat_history": chat_history,
+    }).to_messages()
+
+    result, tools_used = invoke_react_agent(CalculationResponse, messages, llm, tools)
+    # after result obtained:
+    if not result.get("messages"):
+        # try to synthesize a message from structured output
+        text = result.get("output") or result.get("response") or str(result)
+        result_messages = [AIMessage(content=text)]
+    else:
+        result_messages = result.get("messages")
+    storage_messages = [message_to_dict(m) for m in result_messages]
     return {
-
+        "messages": result_messages,
+        "message_for_storage": storage_messages,
+        "actions_taken": state["actions_taken"] + ["calculation_agent"],
+        "current_response": result,
+        "tools_used": tools_used,
+        "next_step": "update_memory",
     }
 
-
-# TODO: Finish implementing the update_memory function. Refer to README.md Task 2.4
-def update_memory(state: AgentState) -> AgentState:
+def update_memory(state: AgentState, config: RunnableConfig) -> AgentState:
     """
     Update conversation memory and record the action.
     """
-
-    # TODO: Retrieve the LLM from config
-
+    llm = config.get("configurable").get("llm")
+    
+    
     prompt_with_history = ChatPromptTemplate.from_messages([
-        SystemMessagePromptTemplate.from_template(MEMORY_SUMMARY_PROMPT),
+        ("system", MEMORY_SUMMARY_PROMPT),
         MessagesPlaceholder("chat_history"),
-    ]).invoke({
-        "chat_history": state.get("messages", []),
-    })
+    ])
 
-    structured_llm = llm.with_structured_output(
-        # TODO Pass in the correct schema from scheams.py to extract conversation summary, active documents
-    )
+    
+    # Normalize history to BaseMessage list
+    chat_history: List[BaseMessage] = normalize_history(state.get("messages", []))
 
-    response = structured_llm.invoke(prompt_with_history)
+    messages = prompt_with_history.invoke({
+        "chat_history": chat_history,
+    }).to_messages()
+
+    structured_llm = llm.with_structured_output(UpdateMemoryResponse)
+
+    response = structured_llm.invoke(messages)
     return {
-        "conversation_summary":  # TODO: Extract summary from response
-            "active_documents":  # TODO: Update with the current active documents
-    "next_step":  # TODO: Update the next step to end
+        "actions_taken": state["actions_taken"] + ["update_memory"],  # ADD THIS
+        "conversation_summary": response.summary,
+        "document_ids": response.document_ids,
+        "next_step": "end"
     }
 
-    def should_continue(state: AgentState) -> str:
-        """Router function"""
-        return state.get("next_step", "end")
+def should_continue(state: AgentState) -> str:
+    """Router function"""
+    return state.get("next_step", "end")
 
-    # TODO: Complete the create_workflow function. Refer to README.md Task 2.5
-    def create_workflow(llm, tools):
+def create_workflow(llm, tools):
         """
         Creates the LangGraph agents.
         Compiles the workflow with an InMemorySaver checkpointer to persist state.
         """
         workflow = StateGraph(AgentState)
 
-        # TODO: Add all the nodes to the workflow by calling workflow.add_node(...)
+        workflow.add_node("classify_intent", classify_intent)
+        workflow.add_node("qa_agent", qa_agent)
+        workflow.add_node("summarization_agent", summarization_agent)
+        workflow.add_node("calculation_agent", calculation_agent)
+        workflow.add_node("update_memory", update_memory)
 
         workflow.set_entry_point("classify_intent")
         workflow.add_conditional_edges(
             "classify_intent",
             should_continue,
             {
-                # TODO: Map the intent strings to the correct node names
+                "qa_agent": "qa_agent",
+                "summarization_agent": "summarization_agent",
+                "calculation_agent": "calculation_agent",
                 "end": END
             }
         )
-
-        # TODO: For each node add an edge that connects it to the update_memory node
-        # qa_agent -> update_memory
-        # summarization_agent -> update_memory
-        # calculation_agent -> update_memory
+        workflow.add_edge("qa_agent", "update_memory")
+        workflow.add_edge("summarization_agent", "update_memory")
+        workflow.add_edge("calculation_agent", "update_memory")
 
         workflow.add_edge("update_memory", END)
 
-        # TODO Modify the return values below by adding a checkpointer with InMemorySaver
-        return workflow.compile()
+        return workflow.compile(checkpointer=MemorySaver())
